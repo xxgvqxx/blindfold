@@ -1,0 +1,23 @@
+# Ops with no matching rule fall back to built-in defaults:
+#   reads allow · db_query allow (except prod+rw -> approve) · staged env ops allow
+#   env_push prod -> approve · cli_run read-subcommands allow · other tier-2 -> approve
+#
+# Context fields: op, tool, project, provider, environment, alias, alias_mode,
+#                 alias_tag, subcommand, subcommand_class
+#
+# Examples (uncomment and adapt):
+#
+# [[rule]]                       # trust vercel passthrough on one project for 8h per approval
+# op = "cli_run"
+# where = { tool = "vercel", project = "liquid-web" }
+# action = "approve"
+# remember = "8h"
+#
+# [[rule]]                       # never let the agent touch a prod rw database
+# op = "db_query"
+# where = { alias_tag = "prod", alias_mode = "rw" }
+# action = "deny"
+#
+# [[rule]]                       # fully headless CI profile: deny all tier 2
+# op = "cli_run"
+# action = "deny"
