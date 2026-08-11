@@ -56,7 +56,9 @@ export async function askSecretValue(name: string, why: string): Promise<string 
     `buttons {"Cancel", "Save"} default button "Save" giving up after ${TIMEOUT_S * 2}`;
   const out = await runOsascript(script, (TIMEOUT_S * 2 + 10) * 1000);
   if (out.startsWith("__CANCELLED__") || out.includes("gave up:true") || !out.includes("button returned:Save")) return null;
-  const m = out.match(/text returned:(.*?)(?:, button returned:|$)/s);
+  // osascript serializes the reply as "button returned:Save, text returned:<v>, gave up:false"
+  // (button BEFORE text), so anchor the capture on the ", gave up:" suffix that always trails it.
+  const m = out.match(/text returned:(.*), gave up:(?:true|false)\s*$/s) ?? out.match(/text returned:(.*)$/s);
   const value = m?.[1] ?? null;
   return value && value.length > 0 ? value : null;
 }

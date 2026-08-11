@@ -1,11 +1,19 @@
 import postgres from "postgres";
 import type { DaemonCtx } from "../ctx";
 import { RpcError } from "../../shared/rpc";
+import { isMultiStatement } from "../sqlscan";
 
 /**
- * DB proxy. One cached connection per alias. Read-only aliases are enforced
- * at the session level (default_transaction_read_only=on sent in the startup
- * packet) — never by parsing SQL.
+ * DB proxy. One cached connection per alias.
+ *
+ * Read-only enforcement is the server's job, not a SQL classifier's: every
+ * query on a "ro" alias runs inside an explicit READ ONLY transaction, which
+ * Postgres refuses to escalate no matter what the submitted SQL sets. The one
+ * way out is submitting several statements in one string (an embedded COMMIT
+ * closes our transaction and the rest runs outside it), so multi-statement
+ * input is refused for ro aliases — a structural check, not a read/write
+ * judgement. Strongest of all is a read-only DB role, which `bf db add`
+ * prints the SQL for.
  */
 
 type Sql = ReturnType<typeof postgres>;
@@ -33,13 +41,29 @@ export function dbList(ctx: DaemonCtx) {
 
 export async function dbQuery(ctx: DaemonCtx, caller: string, params: { alias: string; sql: string; params?: unknown[] }) {
   const { sql, alias } = connFor(ctx, params.alias);
+  if (alias.mode === "ro" && isMultiStatement(params.sql)) {
+    throw new RpcError(
+      "bad_request",
+      "read-only aliases accept one statement per call (a multi-statement string can close the read-only transaction) — send them as separate db_query calls",
+    );
+  }
   await ctx.gate(
     caller,
     { op: "db_query", alias: alias.name, alias_mode: alias.mode, alias_tag: alias.tags },
     `Run SQL on ${alias.name} (${alias.mode}${alias.tags.length ? ", " + alias.tags.join("/") : ""}):\n\n${params.sql.slice(0, 400)}`,
   );
   try {
-    const rows = (await sql.unsafe(params.sql, (params.params as never[]) ?? [])) as unknown as Record<string, unknown>[];
+    // For read-only aliases, run inside an explicit READ ONLY transaction. The
+    // session-level default_transaction_read_only GUC is USERSET — an agent can
+    // flip it off (it persists on the cached max:1 connection) and then write on
+    // a supposedly "ro" alias. A transaction opened READ ONLY cannot be escalated
+    // to read-write, so writes fail regardless of what the submitted SQL sets.
+    const rows = (alias.mode === "ro"
+      ? await (sql as unknown as { begin: (fn: (tx: Sql) => Promise<unknown>) => Promise<unknown> }).begin(async (tx) => {
+          await tx.unsafe("SET TRANSACTION READ ONLY");
+          return tx.unsafe(params.sql, (params.params as never[]) ?? []);
+        })
+      : await sql.unsafe(params.sql, (params.params as never[]) ?? [])) as unknown as Record<string, unknown>[];
     const truncated = Array.isArray(rows) && rows.length > alias.rowLimit;
     const out = Array.isArray(rows) ? rows.slice(0, alias.rowLimit) : rows;
     return ctx.redactor.scrubAny({

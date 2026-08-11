@@ -21,4 +21,5 @@ export const paths = {
   audit: () => join(bfHome(), "audit.jsonl"),
   daemonLog: () => join(bfHome(), "daemon.log"),
   pid: () => join(bfHome(), "daemon.pid"),
+  mgmtToken: () => join(bfHome(), "mgmt.token"),
 };

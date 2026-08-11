@@ -1,13 +1,15 @@
 import net from "node:net";
+import { timingSafeEqual } from "node:crypto";
 import { existsSync, unlinkSync, chmodSync, writeFileSync, realpathSync } from "node:fs";
 import { paths, ensureHome } from "../shared/paths";
 import type { RpcRequest, RpcResponse } from "../shared/rpc";
 import { RpcError } from "../shared/rpc";
 import { loadOrCreateMasterKey } from "./vault";
+import { loadOrCreateMgmtToken } from "../shared/mgmt";
 import { Store } from "./store";
 import { Policy, type PolicyContext } from "./policy";
 import { DaemonCtx } from "./ctx";
-import { auditTail } from "./audit";
+import { auditTail, auditWrite } from "./audit";
 import * as secrets from "./handlers/secrets";
 import * as db from "./handlers/db";
 import * as cli from "./handlers/cli";
@@ -22,9 +24,26 @@ import type { SecretKind } from "../shared/types";
 
 type Handler = (ctx: DaemonCtx, caller: string, params: Record<string, unknown>) => unknown | Promise<unknown>;
 
-function main() {
+/**
+ * Methods that reconfigure the broker or control its lifecycle. They require
+ * the management capability token, which the agent-facing MCP surface never
+ * holds — so an agent reaching the daemon only through MCP cannot register a
+ * prod DB, edit which secrets exist, reload policy, or shut the daemon down.
+ */
+const MANAGEMENT_METHODS = new Set([
+  "secret_add", "secret_rm", "db_add", "db_rm", "cli_add", "cli_pin",
+  "project_add", "import_env", "reload_policy", "shutdown", "status",
+]);
+
+function tokenOk(given: string | undefined, expected: string): boolean {
+  if (!given || given.length !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+}
+
+async function main() {
   ensureHome();
   const masterKey = loadOrCreateMasterKey();
+  const mgmtToken = loadOrCreateMgmtToken();
   const store = new Store(masterKey);
   const policy = new Policy();
   policy.load();
@@ -70,6 +89,9 @@ function main() {
       } catch (e) {
         throw new RpcError("bad_request", (e as Error).message);
       }
+      // If this secret backs a db alias (e.g. rotating db_url:<alias>), drop the
+      // cached postgres pool so the new connection string takes effect immediately.
+      for (const a of c.store.listDbAliases()) if (a.secretName === name) db.dropDbConnection(a.name);
       c.refreshRedactor();
       return { ok: true };
     },
@@ -136,10 +158,13 @@ function main() {
       if (!c.store.getProject(project)) c.store.addProject({ name: project, paths: [], providers: {} });
       const imported: string[] = [];
       const skipped: string[] = [];
+      // Production imports carry the "prod" tag so env_run's hard rule
+      // (prod-tagged secrets never enter a locally spawned process) actually bites.
+      const prodTag = environment === "production" ? ["prod"] : [];
       for (const e of entries) {
         const secretName = `local:${project}:${environment}:${e.key}`;
         const short = e.value.length < 6;
-        c.store.setSecret(secretName, e.value, "generic", short ? ["plain", ...(tags ?? [])] : ["local", ...(tags ?? [])]);
+        c.store.setSecret(secretName, e.value, "generic", short ? ["plain", ...prodTag, ...(tags ?? [])] : ["local", ...prodTag, ...(tags ?? [])]);
         c.store.setEnvEntry({ project, provider: "local", environment, key: e.key, secretName, remoteFingerprint: null });
         (short ? skipped : imported).push(e.key);
       }
@@ -165,7 +190,26 @@ function main() {
   };
 
   const sockPath = paths.socket();
-  if (existsSync(sockPath)) unlinkSync(sockPath);
+  if (existsSync(sockPath)) {
+    // Don't hijack a socket that a live daemon is already serving (concurrent
+    // cold-start from bf + MCP would otherwise orphan the first daemon while
+    // both hold the vault key and the same SQLite file). Only unlink a stale one.
+    const alive = await new Promise<boolean>((resolve) => {
+      const probe = net.createConnection(sockPath);
+      const done = (v: boolean) => {
+        probe.destroy();
+        resolve(v);
+      };
+      probe.once("connect", () => done(true));
+      probe.once("error", () => done(false));
+      setTimeout(() => done(false), 500);
+    });
+    if (alive) {
+      console.log("blindfoldd already running; exiting");
+      process.exit(0);
+    }
+    unlinkSync(sockPath);
+  }
 
   const server = net.createServer((conn) => {
     let buf = "";
@@ -188,11 +232,36 @@ function main() {
     } catch {
       return;
     }
+    const caller = req.caller ?? "unknown";
     let res: RpcResponse;
     try {
       const handler = handlers[req.method];
       if (!handler) throw new RpcError("no_method", `unknown method: ${req.method}`);
-      const result = await handler(ctx, req.caller ?? "unknown", req.params ?? {});
+
+      // Capability gate: management methods require the token the MCP surface
+      // never holds. Constant-time-ish compare avoids a length/prefix oracle.
+      if (MANAGEMENT_METHODS.has(req.method)) {
+        if (!tokenOk(req.token, mgmtToken)) {
+          auditWrite({ caller, op: req.method, detail: {}, decision: "denied", status: "denied", error: "missing/invalid management token" });
+          throw new RpcError("denied", `"${req.method}" is a management method — run it via the bf CLI, not the agent`);
+        }
+      } else if (req.method !== "ping") {
+        // Policy deny short-circuit for the agent surface: an explicit deny
+        // rule (or a catch-all headless-lockdown rule) must block reads and
+        // env_diff too, not only the mutating ops that self-gate. Only "deny"
+        // acts here; allow/approve stay with each handler's own ctx.gate so we
+        // never double-prompt.
+        // op comes LAST: params are caller-controlled, and letting an "op" key
+        // in them override the method name would let policy_explain({op: …})
+        // be judged as the op it is merely asking about.
+        const decision = policy.decide({ ...(req.params ?? {}), op: req.method } as PolicyContext);
+        if (decision.action === "deny") {
+          auditWrite({ caller, op: req.method, detail: { ...(req.params ?? {}) }, decision: "denied", status: "denied", error: decision.rule });
+          throw new RpcError("denied", `denied by policy (${decision.rule})`);
+        }
+      }
+
+      const result = await handler(ctx, caller, req.params ?? {});
       res = { id: req.id, ok: true, result };
     } catch (e) {
       const err = e as RpcError;
@@ -224,4 +293,7 @@ function main() {
   process.on("SIGINT", shutdown);
 }
 
-main();
+main().catch((e) => {
+  console.error(String(e));
+  process.exit(1);
+});

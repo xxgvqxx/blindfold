@@ -30,6 +30,10 @@ export class Policy {
 
   load() {
     this.rules = [];
+    // Grants are keyed by rule index; reloading can reorder/retire rules, so a
+    // surviving grant could auto-allow under a different (or tightened) rule.
+    // Drop remembered grants on reload — the policy has changed, re-approve.
+    this.grants.clear();
     const p = paths.policy();
     if (!existsSync(p)) return;
     const doc = parseToml(readFileSync(p, "utf8")) as { rule?: unknown };

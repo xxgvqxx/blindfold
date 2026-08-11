@@ -137,13 +137,20 @@ async function computeDiff(
       diff.toAdd.push(e.key);
       continue;
     }
-    const remoteFp = r.value !== null ? fingerprint(ctx.store.fpSalt, r.value) : null;
-    if (remoteFp !== null && e.remoteFingerprint !== null && remoteFp !== e.remoteFingerprint) {
+    if (r.value === null) {
+      // Remote value exists but the platform won't decrypt it for us (e.g. a
+      // Vercel "sensitive" var). We cannot tell whether it drifted, so never
+      // auto-clobber it — treat as drifted and skip on push.
+      diff.drifted.push(e.key);
+      continue;
+    }
+    const remoteFp = fingerprint(ctx.store.fpSalt, r.value);
+    if (e.remoteFingerprint !== null && remoteFp !== e.remoteFingerprint) {
       // Remote moved since our last sync — someone else edited it.
       diff.drifted.push(e.key);
       continue;
     }
-    if (remoteFp === null || remoteFp !== localFp) diff.toUpdate.push(e.key);
+    if (remoteFp !== localFp) diff.toUpdate.push(e.key);
     else diff.unchanged.push(e.key);
   }
   const localKeys = new Set(local.map((e) => e.key));

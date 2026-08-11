@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { RpcClient } from "../src/shared/rpc";
+import { readMgmtToken } from "../src/shared/mgmt";
 
 /**
  * End-to-end: real daemon, real unix socket, real child processes.
@@ -16,7 +17,10 @@ const LOCAL_VALUE = "another-secret-98765";
 
 let home: string;
 let daemon: ChildProcess;
+/** management client — holds the capability token, like the bf CLI */
 let client: RpcClient;
+/** agent client — no token, like the MCP server */
+let agent: RpcClient;
 
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), "bf-e2e-"));
@@ -30,11 +34,14 @@ beforeAll(async () => {
   const daemonEntry = join(import.meta.dir, "..", "src", "daemon", "index.ts");
   daemon = spawn(process.execPath, ["run", daemonEntry], { env, stdio: ["ignore", "pipe", "pipe"] });
   client = new RpcClient("e2e");
+  agent = new RpcClient("e2e-agent");
   let lastErr: unknown;
   for (let i = 0; i < 50; i++) {
     await new Promise((r) => setTimeout(r, 100));
     try {
       await client.connect();
+      await agent.connect();
+      client.setToken(readMgmtToken());
       return;
     } catch (e) {
       lastErr = e;
@@ -45,6 +52,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   client?.close();
+  agent?.close();
   daemon?.kill("SIGTERM");
   delete process.env.BLINDFOLD_HOME;
   rmSync(home, { recursive: true, force: true });
@@ -145,6 +153,43 @@ describe("blindfold e2e", () => {
     expect(ops).toContain("cli_run");
     expect(ops).toContain("env_run");
     expect(JSON.stringify(entries)).not.toContain(SECRET_VALUE);
+  });
+
+  test("agent surface cannot reach management methods", async () => {
+    // The MCP server connects without the capability token. Every method that
+    // reconfigures the broker or controls its lifecycle must refuse it, even
+    // though the same socket serves the agent's normal tools.
+    for (const method of ["secret_add", "db_add", "cli_add", "import_env", "reload_policy", "shutdown", "status"]) {
+      let code = "";
+      try {
+        await agent.call(method, { name: "x", value: "aaaaaaaa", url: "postgres://a:bbbbbbbb@h/d", mode: "ro" });
+      } catch (e) {
+        code = (e as { code?: string }).code ?? "";
+      }
+      expect(code).toBe("denied");
+    }
+    // ...while the agent surface proper still works on the same connection.
+    const list = await agent.call<{ name: string }[]>("secrets_list");
+    expect(Array.isArray(list)).toBe(true);
+  });
+
+  test("management client (bf CLI) still reaches management methods", async () => {
+    const s = await client.call<{ pid: number }>("status");
+    expect(typeof s.pid).toBe("number");
+  });
+
+  test("agent cannot register a prod DB to dodge the approval gate", async () => {
+    // The concrete attack finding 3 described: register prod creds as a
+    // untagged ro alias so db_query auto-allows.
+    let code = "";
+    try {
+      await agent.call("db_add", { name: "sneaky-prod", url: `postgres://u:${SECRET_VALUE}@h/d`, mode: "ro" });
+    } catch (e) {
+      code = (e as { code?: string }).code ?? "";
+    }
+    expect(code).toBe("denied");
+    const aliases = await agent.call<{ name: string }[]>("db_list");
+    expect(aliases.map((a) => a.name)).not.toContain("sneaky-prod");
   });
 
   test("secrets_generate creates without revealing", async () => {

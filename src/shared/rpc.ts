@@ -8,6 +8,8 @@ export interface RpcRequest {
   method: string;
   params: Record<string, unknown>;
   caller: string;
+  /** management capability token; present only for admin/mutating methods */
+  token?: string;
 }
 
 export type RpcResponse =
@@ -28,8 +30,16 @@ export class RpcClient {
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private buf = "";
+  private token: string | undefined;
 
-  constructor(private caller: string) {}
+  constructor(private caller: string, token?: string) {
+    this.token = token;
+  }
+
+  /** Attach the management token (read after the daemon has created it). */
+  setToken(token: string | undefined) {
+    this.token = token;
+  }
 
   connect(): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -73,7 +83,7 @@ export class RpcClient {
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.sock) return Promise.reject(new Error("not connected"));
     const id = this.nextId++;
-    const req: RpcRequest = { id, method, params, caller: this.caller };
+    const req: RpcRequest = { id, method, params, caller: this.caller, token: this.token };
     this.sock.write(JSON.stringify(req) + "\n");
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });

@@ -27,6 +27,13 @@ binary pinning, injection scoping, policy gating with native approval dialogs,
 and output redaction — and every use is audited. If you want zero soft boundary,
 deny Tier 2 in policy and live with typed operations only.
 
+Management operations (registering databases and CLIs, adding secrets,
+reloading policy, shutting down) require a capability token that lives in a
+0600 file and that the MCP surface never sends — so an agent limited to the
+MCP tools cannot reconfigure the broker around its own constraints. An agent
+with a shell running as you can read that file, which is the same-user case
+below.
+
 Out of scope entirely: malware running as your user, root, and compromised
 upstream CLI releases.
 
@@ -61,7 +68,7 @@ The daemon starts on demand and holds the vault key from the macOS Keychain
 | `secrets_list` | hard | names, kinds, tags — never values |
 | `secrets_request` | hard | native dialog asks *you* to paste a new secret |
 | `secrets_generate` | hard | random secret no one ever sees |
-| `db_list` / `db_schema` / `db_query` / `db_explain` | hard | SQL over the daemon's own connection; ro aliases session-enforced; results capped + scrubbed |
+| `db_list` / `db_schema` / `db_query` / `db_explain` | hard | SQL over the daemon's own connection; `ro` aliases run every query in a server-side READ ONLY transaction (single statement per call, so no embedded `COMMIT` can escape it); results capped + scrubbed |
 | `env_list` / `env_pull` / `env_set` / `env_rm` / `env_diff` / `env_push` | hard | git-like env sync with Vercel (incl. `preview:<branch>`) and Railway; drift detected, never clobbered |
 | `cli_run` | soft | pinned provider CLI, token injected, output scrubbed, policy-gated |
 | `env_run` | soft | dev server / build with imported env; `prod`-tagged secrets never injected |
@@ -101,7 +108,9 @@ catchable — redaction is the last layer, not the boundary.
 
 v0.1 — working: vault, daemon, policy/approvals/audit, redaction, Postgres
 proxy, Tier-2 runner with pinning, Vercel + Railway env sync, dotenv import,
-19-tool MCP server, `bf` CLI. Untested against live provider APIs: the Vercel
+19-tool MCP server, `bf` CLI. 56 tests, including live-Postgres tests that try
+to escalate a read-only alias six different ways and an end-to-end suite that
+proves injection + redaction with real processes. Untested against live provider APIs: the Vercel
 `decrypt=true` pull and the Railway GraphQL schema — treat `env_pull`/`env_push`
 as beta until exercised. Not yet built: Modal/Supabase typed verbs (use
 `bf cli preset` passthrough), Touch ID helper (osascript dialogs today), MySQL,
