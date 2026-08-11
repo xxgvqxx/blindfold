@@ -1,4 +1,5 @@
 import net from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import { paths } from "./paths";
 
 /** Newline-delimited JSON over a 0600 unix socket. */
@@ -24,12 +25,38 @@ export class RpcError extends Error {
   }
 }
 
+/**
+ * Reassembles newline-delimited JSON from arbitrarily chunked socket reads.
+ * Both ends of the connection frame messages the same way, so they share this.
+ *
+ * Decoding goes through a StringDecoder rather than chunk.toString(): a socket
+ * read can split a multi-byte UTF-8 character, and toString() would turn each
+ * half into a replacement character. Redaction markers («») and any non-ASCII
+ * in CLI output or query results are multi-byte, so this is a live concern on
+ * large payloads, not a theoretical one.
+ */
+export class LineReader {
+  private buf = "";
+  private decoder = new StringDecoder("utf8");
+
+  constructor(private onLine: (line: string) => void) {}
+
+  push(chunk: string | Buffer) {
+    this.buf += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    let idx: number;
+    while ((idx = this.buf.indexOf("\n")) >= 0) {
+      const line = this.buf.slice(0, idx);
+      this.buf = this.buf.slice(idx + 1);
+      if (line.trim()) this.onLine(line);
+    }
+  }
+}
+
 /** Client used by the MCP server and bf CLI. */
 export class RpcClient {
   private sock: net.Socket | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-  private buf = "";
   private token: string | undefined;
 
   constructor(private caller: string, token?: string) {
@@ -46,7 +73,8 @@ export class RpcClient {
       const sock = net.createConnection(paths.socket());
       sock.once("connect", () => {
         this.sock = sock;
-        sock.on("data", (chunk) => this.onData(chunk.toString("utf8")));
+        const reader = new LineReader((line) => this.onLine(line));
+        sock.on("data", (chunk) => reader.push(chunk));
         sock.on("close", () => this.failAll(new Error("daemon connection closed")));
         resolve();
       });
@@ -54,25 +82,18 @@ export class RpcClient {
     });
   }
 
-  private onData(text: string) {
-    this.buf += text;
-    let idx: number;
-    while ((idx = this.buf.indexOf("\n")) >= 0) {
-      const line = this.buf.slice(0, idx);
-      this.buf = this.buf.slice(idx + 1);
-      if (!line.trim()) continue;
-      let msg: RpcResponse;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const p = this.pending.get(msg.id);
-      if (!p) continue;
-      this.pending.delete(msg.id);
-      if (msg.ok) p.resolve(msg.result);
-      else p.reject(new RpcError(msg.error.code, msg.error.message));
+  private onLine(line: string) {
+    let msg: RpcResponse;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
     }
+    const p = this.pending.get(msg.id);
+    if (!p) return;
+    this.pending.delete(msg.id);
+    if (msg.ok) p.resolve(msg.result);
+    else p.reject(new RpcError(msg.error.code, msg.error.message));
   }
 
   private failAll(err: Error) {

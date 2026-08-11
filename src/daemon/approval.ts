@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { runCollect } from "../shared/proc";
 
 /**
  * Native approval dialogs via osascript. Phase-2 upgrade path: a small Swift
@@ -8,22 +8,10 @@ import { spawn } from "node:child_process";
 
 const TIMEOUT_S = 120;
 
-function runOsascript(script: string, timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/osascript", ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      // osascript exits 1 when the user cancels; that is a deny, not an error.
-      if (code === 0) resolve(out.trim());
-      else resolve(`__CANCELLED__:${err.trim()}`);
-    });
-    child.on("error", reject);
-  });
+async function runOsascript(script: string, timeoutMs: number): Promise<string> {
+  const res = await runCollect("/usr/bin/osascript", { args: ["-e", script], timeoutMs });
+  // osascript exits 1 when the user cancels; that is a deny, not an error.
+  return res.exitCode === 0 ? res.stdout.trim() : `__CANCELLED__:${res.stderr.trim()}`;
 }
 
 function esc(s: string): string {

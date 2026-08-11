@@ -6,15 +6,23 @@ import { auditWrite } from "./audit";
 import { RpcError } from "../shared/rpc";
 
 export class DaemonCtx {
-  redactor: Redactor;
+  private cachedRedactor: Redactor | null = null;
 
-  constructor(public store: Store, public policy: Policy) {
-    this.redactor = new Redactor(store.allValuesForRedaction());
+  constructor(public store: Store, public policy: Policy) {}
+
+  /**
+   * Rebuilding decrypts the whole vault, so it happens on first use after a
+   * change rather than once per change — a 50-key import rebuilds once, and
+   * only if something is scrubbed afterwards.
+   */
+  get redactor(): Redactor {
+    if (!this.cachedRedactor) this.cachedRedactor = new Redactor(this.store.allValuesForRedaction());
+    return this.cachedRedactor;
   }
 
-  /** Rebuild redaction patterns after any secret change. */
+  /** Invalidate redaction patterns after any secret change. */
   refreshRedactor() {
-    this.redactor = new Redactor(this.store.allValuesForRedaction());
+    this.cachedRedactor = null;
   }
 
   /**

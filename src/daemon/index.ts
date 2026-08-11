@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { existsSync, unlinkSync, chmodSync, writeFileSync, realpathSync } from "node:fs";
 import { paths, ensureHome } from "../shared/paths";
 import type { RpcRequest, RpcResponse } from "../shared/rpc";
-import { RpcError } from "../shared/rpc";
+import { RpcError, LineReader } from "../shared/rpc";
 import { loadOrCreateMasterKey } from "./vault";
 import { loadOrCreateMgmtToken } from "../shared/mgmt";
 import { Store } from "./store";
@@ -212,16 +212,8 @@ async function main() {
   }
 
   const server = net.createServer((conn) => {
-    let buf = "";
-    conn.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      let idx: number;
-      while ((idx = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
-        if (line.trim()) void dispatch(line, conn);
-      }
-    });
+    const reader = new LineReader((line) => void dispatch(line, conn));
+    conn.on("data", (chunk) => reader.push(chunk));
     conn.on("error", () => {});
   });
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, readlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { paths, ensureHome } from "../shared/paths";
 import { connectOrStart } from "../shared/launch";
@@ -63,10 +63,6 @@ function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(`--${name}`);
   if (i < 0) return undefined;
   return args[i + 1];
-}
-
-function hasFlag(args: string[], name: string): boolean {
-  return args.includes(`--${name}`);
 }
 
 function csv(v: string | undefined): string[] {

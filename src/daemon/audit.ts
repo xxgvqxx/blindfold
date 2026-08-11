@@ -4,13 +4,24 @@ import type { AuditEntry } from "../shared/types";
 
 /** Append-only JSONL. Names and decisions only — never values. */
 
+/**
+ * appendFileSync's `mode` applies only when it creates the file, so the
+ * permissions are fixed up once per daemon rather than on every entry — this
+ * runs on the path of every gated operation.
+ */
+let permsChecked = false;
+
 export function auditWrite(entry: Omit<AuditEntry, "ts">) {
   ensureHome();
+  const path = paths.audit();
   const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
-  appendFileSync(paths.audit(), line + "\n", { mode: 0o600 });
-  try {
-    chmodSync(paths.audit(), 0o600);
-  } catch {}
+  appendFileSync(path, line + "\n", { mode: 0o600 });
+  if (!permsChecked) {
+    permsChecked = true;
+    try {
+      chmodSync(path, 0o600);
+    } catch {}
+  }
 }
 
 export function auditTail(n: number, opFilter?: string): AuditEntry[] {

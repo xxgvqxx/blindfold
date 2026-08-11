@@ -1,9 +1,9 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import type { DaemonCtx } from "../ctx";
 import { RpcError } from "../../shared/rpc";
+import { runCollect } from "../../shared/proc";
 
 /**
  * Tier 2: spawn processes with secrets injected into their environment.
@@ -30,50 +30,8 @@ function baseEnv(): Record<string, string> {
   };
 }
 
-interface SpawnResult {
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-  truncated: boolean;
-  timedOut: boolean;
-}
-
-function runPinned(
-  binPath: string,
-  args: string[],
-  env: Record<string, string>,
-  cwd: string | undefined,
-  timeoutMs: number,
-): Promise<SpawnResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(binPath, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    let truncated = false;
-    let timedOut = false;
-    const cap = (cur: string, d: Buffer) => {
-      if (cur.length >= OUTPUT_CAP) {
-        truncated = true;
-        return cur;
-      }
-      return cur + d.toString("utf8");
-    };
-    child.stdout.on("data", (d) => (stdout = cap(stdout, d)));
-    child.stderr.on("data", (d) => (stderr = cap(stderr, d)));
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ exitCode: code, stdout, stderr, truncated, timedOut });
-    });
-  });
-}
+const runPinned = (binPath: string, args: string[], env: Record<string, string>, cwd: string | undefined, timeoutMs: number) =>
+  runCollect(binPath, { args, env, cwd, timeoutMs, outputCap: OUTPUT_CAP });
 
 export async function cliRun(
   ctx: DaemonCtx,

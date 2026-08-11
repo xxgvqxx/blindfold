@@ -54,6 +54,44 @@ describe("Redactor", () => {
     expect(r2.scrub("abcdef")).toBe("abcdef");
   });
 
+  test("adjacent matches with no separator", () => {
+    const r2 = new Redactor([{ name: "a", value: "aaaaaa" }, { name: "b", value: "bbbbbb" }]);
+    expect(r2.scrub("aaaaaabbbbbb")).toBe("«a»«b»");
+  });
+
+  test("match at the very start and very end of the text", () => {
+    expect(r.scrub("vc_tok_ABCDEF123456")).toBe("«token:vercel»");
+    expect(r.scrub("x vc_tok_ABCDEF123456")).toBe("x «token:vercel»");
+    expect(r.scrub("vc_tok_ABCDEF123456 x")).toBe("«token:vercel» x");
+  });
+
+  test("overlapping patterns: the earlier, longer match wins and the rest is broken", () => {
+    const r2 = new Redactor([{ name: "long", value: "abcdefgh" }, { name: "short", value: "defghijk" }]);
+    const out = r2.scrub("abcdefghijk");
+    expect(out).toBe("«long»ijk");
+    // The point is that no complete secret survives.
+    expect(out).not.toContain("abcdefgh");
+    expect(out).not.toContain("defghijk");
+  });
+
+  test("no patterns, or no matches, returns the input unchanged", () => {
+    expect(new Redactor([]).scrub("nothing to do")).toBe("nothing to do");
+    expect(r.scrub("nothing to do")).toBe("nothing to do");
+  });
+
+  test("stays fast with a large vault and large output", () => {
+    // A naive scan-per-pattern is O(patterns x length); this must not be.
+    const many = Array.from({ length: 800 }, (_, i) => ({ name: `s${i}`, value: `secret-value-${i}-padding` }));
+    const big = new Redactor(many);
+    const text = ("lorem ipsum dolor sit amet ".repeat(4000) + "secret-value-42-padding").repeat(2);
+    const started = performance.now();
+    const out = big.scrub(text);
+    const elapsed = performance.now() - started;
+    expect(out).toContain("«s42»");
+    expect(out).not.toContain("secret-value-42-padding");
+    expect(elapsed).toBeLessThan(1000);
+  });
+
   test("json-escaped transform", () => {
     const r3 = new Redactor([{ name: "s", value: 'pa"ss\nword' }]);
     const escaped = JSON.stringify('pa"ss\nword').slice(1, -1);
